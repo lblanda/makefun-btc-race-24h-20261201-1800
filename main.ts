@@ -7,7 +7,9 @@
 // trend: it buys the whole cash balance when the 30-bar simple moving average
 // of closes crosses above the 120-bar average, and sells everything when it
 // crosses back below, or when the close falls 1.5% under the buy's fill price
-// (a stop-loss for a falling race window). On the dev window this makes a
+// (a stop-loss for a falling race window). A buy the replay rejects is
+// retried on the following bars while the trend still points up, so one gapped
+// open cannot strand the bot in cash for a whole trend. On the dev window this makes a
 // handful of trades, stays in cash through the flat stretches, and ends in
 // profit; on a falling window it sits in cash instead of riding the drop.
 //
@@ -30,6 +32,10 @@ let sumSlow = 0;
 let prevFast: number | null = null;
 let prevSlow: number | null = null;
 let entryPrice: number | null = null; // USDC per cbBTC at the latest buy fill
+// A buy the replay rejected (a gap past max slippage, say) leaves the bot flat
+// in an uptrend: retry on the following bars while the fast average stays
+// above the slow one, instead of waiting for the next cross.
+let buyMissed = false;
 
 function priceOf(state: BarsState, raw: string): number {
   const scale = state.symbols.get(SYMBOL)?.price_scale ?? 5;
@@ -38,11 +44,13 @@ function priceOf(state: BarsState, raw: string): number {
 
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   // Record fills of the orders decided on the previous batch: a buy fill sets
-  // the entry price the stop-loss measures from, a sell fill clears it.
+  // the entry price the stop-loss measures from, a sell fill clears it, and a
+  // rejected buy marks the entry as missed so the next bars retry it.
   for (const fill of batch.fills) {
-    if (fill.symbol !== SYMBOL || fill.status !== 'filled') continue;
-    if (fill.side === 'buy') entryPrice = priceOf(state, fill.price);
-    if (fill.side === 'sell') entryPrice = null;
+    if (fill.symbol !== SYMBOL) continue;
+    if (fill.side === 'buy' && fill.status === 'filled') entryPrice = priceOf(state, fill.price);
+    if (fill.side === 'buy' && fill.status === 'rejected') buyMissed = true;
+    if (fill.side === 'sell' && fill.status === 'filled') entryPrice = null;
   }
 
   // A minute with no CBBTC bar carries no new information: hold still.
@@ -80,9 +88,13 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     return [];
   }
 
-  if (crossedUp && state.cash >= 1_000_000n) {
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  if (crossedUp || (buyMissed && maFast > maSlow)) {
+    buyMissed = false;
+    if (state.cash >= 1_000_000n) {
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
   }
+  if (crossedDown) buyMissed = false;
   return [];
 }
 
